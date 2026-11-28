@@ -829,6 +829,62 @@ if CommandLine.arguments.contains("--smoke-bundles") {
     log.finish()
 }
 
+// Math delimiters: `$…$`/`$$…$$` and the LaTeX `\(…\)`/`\[…\]` forms all reach
+// SwiftMath instead of leaking into prose (no network, no UI).
+if CommandLine.arguments.contains("--smoke-math") {
+    var log = CheckLog()
+    _ = NSApplication.shared
+    func mathCount(_ text: String) -> Int {
+        MarkdownRenderer.segments(text).filter { if case .math = $0 { return true }; return false }.count
+    }
+    func proseText(_ text: String) -> String {
+        MarkdownRenderer.segments(text).compactMap { if case .prose(let p) = $0 { return p }; return nil }
+            .joined(separator: "\n")
+    }
+    func attachments(_ markdown: String) -> Int {
+        let rendered = MarkdownRenderer.attributedProse(markdown)
+        var count = 0
+        rendered.enumerateAttribute(.attachment, in: NSRange(location: 0, length: rendered.length)) { value, _, _ in
+            if value != nil { count += 1 }
+        }
+        return count
+    }
+
+    let maxwell = #"""
+    Maxwell’s equations describe how electric and magnetic fields are created. In differential form:
+    \[ \nabla \cdot \mathbf{E} = \frac{\rho}{\varepsilon_0} \qquad \nabla \cdot \mathbf{B} = 0 \]
+    \[ \nabla \times \mathbf{E} = -\frac{\partial \mathbf{B}}{\partial t} \]
+    """#
+    log.check("one-line \\[…\\] blocks become math", mathCount(maxwell) == 2, "math=\(mathCount(maxwell))")
+    log.check("no \\[…\\] left in prose", !proseText(maxwell).contains(#"\nabla"#), proseText(maxwell))
+    let unrendered = MarkdownRenderer.segments(maxwell).compactMap { segment -> String? in
+        guard case .math(let latex) = segment else { return nil }
+        return MarkdownRenderer.mathImage(latex, fontSize: 17, display: true) == nil ? latex : nil
+    }
+    log.check("SwiftMath typesets the Maxwell blocks", unrendered.isEmpty, unrendered.joined(separator: " | "))
+
+    let multiline = "Before\n\\[\n\\int_0^1 x\\,dx = \\tfrac12\n\\]\nAfter"
+    log.check("multi-line \\[ … \\] block becomes math", mathCount(multiline) == 1, "math=\(mathCount(multiline))")
+    log.check("prose around a block survives", proseText(multiline) == "Before\nAfter", proseText(multiline))
+
+    let midline = #"\[x^2\] is a square, and this line stays prose."#
+    log.check("a line closing mid-way is not a block", mathCount(midline) == 0)
+    log.check("…and renders inline", attachments(midline) == 1, "attachments=\(attachments(midline))")
+
+    let mixed = #"Energy \(E = mc^2\) and $x^2$."#
+    log.check("\\(…\\) and $…$ both render inline", attachments(mixed) == 2, "attachments=\(attachments(mixed))")
+    log.check("no literal \\( left", !MarkdownRenderer.attributedProse(mixed).string.contains("("))
+
+    let code = #"Use `\(foo\)` in a regex."#
+    log.check("code spans are left alone", attachments(code) == 0, "attachments=\(attachments(code))")
+    log.check("code span text intact", MarkdownRenderer.attributedProse(code).string.contains(#"\(foo\)"#),
+              MarkdownRenderer.attributedProse(code).string)
+
+    log.check("prices are not math", attachments("costs $5 and $10 today") == 0)
+    log.check("$$ blocks still work", mathCount("a\n$$\nx^2\n$$\nb") == 1 && mathCount("$$x^2$$") == 1)
+    log.finish()
+}
+
 // Reasoning: the wire spellings, and the waiting row's line (no network, no UI).
 if CommandLine.arguments.contains("--smoke-reasoning") {
     var log = CheckLog()
@@ -1010,7 +1066,9 @@ func installBenchmarkConversation(minLength: Int) -> URL {
     ## Section heading
 
     Some **bold** prose with `inline code`, a [link](https://example.com) and \
-    inline math $e^{i\\pi} + 1 = 0$ to exercise every render path.
+    inline math $e^{i\\pi} + 1 = 0$ and \\(a^2 + b^2 = c^2\\) to exercise every render path.
+
+    \\[ \\nabla \\cdot \\mathbf{E} = \\frac{\\rho}{\\varepsilon_0} \\]
 
     ```swift
     func fib(_ n: Int) -> Int { n < 2 ? n : fib(n - 1) + fib(n - 2) }

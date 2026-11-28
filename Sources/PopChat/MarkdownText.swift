@@ -102,6 +102,36 @@ enum MarkdownRenderer {
                 continue
             }
 
+            // `\[ … \]` display math (OpenAI-style). Must be split out here:
+            // left in prose, the markdown parser reads `\[` as an escaped
+            // bracket and drops the backslash, leaving bare `[ … ]`.
+            // A line that closes mid-way (`\[x\] is …`) is inline math, not a block.
+            if trimmed.hasPrefix(#"\["#),
+               trimmed.hasSuffix(#"\]"#) || !trimmed.dropFirst(2).contains(#"\]"#) {
+                flushProse()
+                var body = String(trimmed.dropFirst(2))
+                if body.hasSuffix(#"\]"#) {
+                    result.append(.math(String(body.dropLast(2)).trimmingCharacters(in: .whitespaces)))
+                    i += 1
+                    continue
+                }
+                var math: [String] = body.trimmingCharacters(in: .whitespaces).isEmpty ? [] : [body]
+                i += 1
+                // Unclosed mid-stream: everything to the end is math, like `$$`.
+                while i < lines.count {
+                    let next = lines[i].trimmingCharacters(in: .whitespaces)
+                    i += 1
+                    if next.hasSuffix(#"\]"#) {
+                        body = String(next.dropLast(2))
+                        if !body.trimmingCharacters(in: .whitespaces).isEmpty { math.append(body) }
+                        break
+                    }
+                    math.append(lines[i - 1])
+                }
+                result.append(.math(math.joined(separator: "\n")))
+                continue
+            }
+
             if trimmed.hasPrefix(">") {
                 flushProse()
                 var quote: [String] = []
@@ -274,9 +304,9 @@ enum MarkdownRenderer {
     private static func buildProse(_ markdown: String) -> NSAttributedString {
         // Inline math is swapped for placeholder tokens before markdown parsing
         // (so the parser can't mangle it), then replaced with rendered attachments.
-        var mathParts: [String] = []
+        var mathParts: [InlineMath] = []
         var source = markdown
-        if markdown.contains("$") {
+        if markdown.contains("$") || markdown.contains(#"\("#) || markdown.contains(#"\["#) {
             (source, mathParts) = extractInlineMath(markdown)
         }
 
@@ -491,39 +521,65 @@ enum MarkdownRenderer {
         return image
     }
 
-    /// Matches `$…$` spans that plausibly contain math (no surrounding spaces, and
-    /// either math syntax characters or no whitespace at all) and swaps them for
-    /// placeholder tokens the markdown parser passes through untouched.
-    private static func extractInlineMath(_ markdown: String) -> (String, [String]) {
-        guard let regex = try? NSRegularExpression(pattern: #"\$([^\s$](?:[^$\n]*[^\s$])?)\$"#) else {
-            return (markdown, [])
-        }
-        let text = markdown as NSString
-        var parts: [String] = []
-        var result = markdown
-        let matches = regex.matches(in: markdown, range: NSRange(location: 0, length: text.length))
-        for match in matches.reversed() {
-            let content = text.substring(with: match.range(at: 1))
-            let mathy = content.rangeOfCharacter(from: CharacterSet(charactersIn: "\\^_{}=")) != nil
-                || !content.contains(" ")
-            guard mathy else { continue }
-            parts.insert(content, at: 0)
-            let start = result.index(result.startIndex, offsetBy: match.range.location)
-            let end = result.index(start, offsetBy: match.range.length)
-            result.replaceSubrange(start..<end, with: "⟦M\(match.range.location)⟧")
-        }
-        // Re-key tokens by order of appearance so substitution can find them.
-        var ordered = result
-        var index = 0
-        while let tokenRange = ordered.range(of: #"⟦M\d+⟧"#, options: .regularExpression) {
-            ordered.replaceSubrange(tokenRange, with: "⟦MATH\(index)⟧")
-            index += 1
-        }
-        return (ordered, parts)
+    /// One inline formula pulled out of prose, with the delimiters it came in
+    /// (so a formula SwiftMath can't draw falls back to exactly what was sent).
+    struct InlineMath {
+        let latex: String
+        let open: String
+        let close: String
     }
 
-    private static func substituteInlineMath(in result: NSMutableAttributedString, parts: [String]) {
-        for (index, latex) in parts.enumerated() {
+    private static let inlineMathPatterns: [(regex: NSRegularExpression, open: String, close: String, explicit: Bool)] = [
+        // Explicit LaTeX delimiters are unambiguous — no "looks like math" test.
+        (try! NSRegularExpression(pattern: #"\\\((.+?)\\\)"#), #"\("#, #"\)"#, true),
+        (try! NSRegularExpression(pattern: #"\\\[(.+?)\\\]"#), #"\["#, #"\]"#, true),
+        (try! NSRegularExpression(pattern: #"\$([^\s$](?:[^$\n]*[^\s$])?)\$"#), "$", "$", false),
+    ]
+
+    private static let codeSpanRegex = try! NSRegularExpression(pattern: "(`+)[^`]*?\\1")
+
+    /// Matches inline math — `\(…\)`, mid-line `\[…\]`, and `$…$` spans that
+    /// plausibly contain math (no surrounding spaces, and either math syntax
+    /// characters or no whitespace at all) — and swaps them for placeholder
+    /// tokens the markdown parser passes through untouched. Nothing inside a
+    /// backtick code span is touched.
+    private static func extractInlineMath(_ markdown: String) -> (String, [InlineMath]) {
+        let text = markdown as NSString
+        let whole = NSRange(location: 0, length: text.length)
+        let codeSpans = codeSpanRegex.matches(in: markdown, range: whole).map(\.range)
+        func overlaps(_ a: NSRange, _ b: NSRange) -> Bool { NSIntersectionRange(a, b).length > 0 }
+
+        // Earlier patterns win on overlap, so `\(…$…\)` stays one formula.
+        var taken: [(range: NSRange, math: InlineMath)] = []
+        for pattern in inlineMathPatterns {
+            for match in pattern.regex.matches(in: markdown, range: whole) {
+                let range = match.range
+                guard !codeSpans.contains(where: { overlaps($0, range) }),
+                      !taken.contains(where: { overlaps($0.range, range) }) else { continue }
+                let content = text.substring(with: match.range(at: 1))
+                if !pattern.explicit {
+                    let mathy = content.rangeOfCharacter(from: CharacterSet(charactersIn: "\\^_{}=")) != nil
+                        || !content.contains(" ")
+                    guard mathy else { continue }
+                }
+                let latex = pattern.explicit ? content.trimmingCharacters(in: .whitespaces) : content
+                taken.append((range, InlineMath(latex: latex, open: pattern.open, close: pattern.close)))
+            }
+        }
+        taken.sort { $0.range.location < $1.range.location }
+
+        // Splice back to front so earlier ranges stay valid; tokens are numbered
+        // in order of appearance so substitution can find them.
+        let result = NSMutableString(string: markdown)
+        for (index, item) in taken.enumerated().reversed() {
+            result.replaceCharacters(in: item.range, with: "⟦MATH\(index)⟧")
+        }
+        return (result as String, taken.map(\.math))
+    }
+
+    private static func substituteInlineMath(in result: NSMutableAttributedString, parts: [InlineMath]) {
+        for (index, part) in parts.enumerated() {
+            let latex = part.latex
             let token = "⟦MATH\(index)⟧"
             let range = (result.string as NSString).range(of: token)
             guard range.location != NSNotFound else { continue }
@@ -539,7 +595,7 @@ enum MarkdownRenderer {
                 )
                 result.replaceCharacters(in: range, with: NSAttributedString(attachment: attachment))
             } else {
-                result.replaceCharacters(in: range, with: "$\(latex)$")
+                result.replaceCharacters(in: range, with: "\(part.open)\(latex)\(part.close)")
             }
         }
     }
