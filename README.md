@@ -79,6 +79,7 @@ Secrets are a plain JSON file, not the Keychain: builds from source are ad-hoc s
 | ⌘F | find in chat (↑/↓ or ⌘G/⇧⌘G to step, ⎋ to close) |
 | ⌘E | large draft editor (⌘↩ sends) |
 | ⌘P | pin the panel open |
+| ⌘+ / ⌘− / ⌘0 | larger / smaller / default chat text (remembered) |
 | ⌘, | Settings |
 | ↩ / ⇧↩ | send / newline |
 | ↑ / ↓ | recall prompts you've sent (empty composer only) |

@@ -58,7 +58,23 @@ final class FloatingPanel: NSPanel {
             onAttachablePaste()
             return true
         }
+        if Self.handleTextScaleShortcut(event) { return true }
         return super.performKeyEquivalent(with: event)
+    }
+
+    /// ⌘+ / ⌘− / ⌘0 step the chat text size (`TextScale`). ⌘+ is accepted as
+    /// ⌘= too — the unshifted key — as Safari and most Mac apps do. Matched by
+    /// character, so non-US layouts that put = and − elsewhere still work.
+    static func handleTextScaleShortcut(_ event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control])
+        guard modifiers == .command, let key = event.charactersIgnoringModifiers else { return false }
+        switch key {
+        case "=", "+": TextScale.increase()
+        case "-", "−", "_": TextScale.decrease()
+        case "0": TextScale.reset()
+        default: return false
+        }
+        return true
     }
 
     static func pasteboardHasAttachable(_ pasteboard: NSPasteboard) -> Bool {

@@ -686,6 +686,8 @@ private struct HeaderWidthKey: PreferenceKey {
 /// streaming ticks and keystrokes — no markdown segmentation, no
 /// attributed-string rebuilds, no measurement.
 private struct MessageRow: View, Equatable {
+    /// Re-renders on ⌘+/⌘− — the strings below bake the size in.
+    @ObservedObject private var textScale = TextScaleModel.shared
     let message: ChatMessage
     /// True for the LAST row only, and only while the last turn can be re-run:
     /// it carries Retry / Edit prompt. Part of == like `find`, so the rest of
@@ -948,6 +950,8 @@ private struct MessageRow: View, Equatable {
 /// renders the waiting indicator instead), so nothing here re-measures while
 /// reasoning is still arriving.
 private struct ReasoningDisclosure: View {
+    /// Re-renders on ⌘+/⌘− — the strings below bake the size in.
+    @ObservedObject private var textScale = TextScaleModel.shared
     let text: String
 
     @State private var expanded = false

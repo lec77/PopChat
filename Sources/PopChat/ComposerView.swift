@@ -137,7 +137,7 @@ struct ComposerTextView: NSViewRepresentable {
         textView.onCompositionChange = { [weak coordinator = context.coordinator] in
             coordinator?.syncFromTextView()
         }
-        textView.font = .systemFont(ofSize: 13)
+        textView.font = .systemFont(ofSize: TextScale.size(13))
         textView.textColor = .labelColor
         textView.drawsBackground = false
         textView.isRichText = false
@@ -173,6 +173,12 @@ struct ComposerTextView: NSViewRepresentable {
         let coordinator = context.coordinator
         coordinator.parent = self
         guard let textView = coordinator.textView else { return }
+        // ⌘+/⌘− — the parent observes TextScale, so this runs on every step.
+        let fontSize = TextScale.size(13)
+        if textView.font?.pointSize != fontSize {
+            textView.font = .systemFont(ofSize: fontSize)
+            coordinator.remeasure()
+        }
         // Never write to the text view mid-composition: assigning `string` clears
         // the input context's marked text and aborts the IME session, so any
         // re-render arriving while the user was composing (streaming tokens do it
@@ -261,7 +267,7 @@ struct ComposerTextView: NSViewRepresentable {
                   let layoutManager = textView.layoutManager,
                   let container = textView.textContainer else { return }
             layoutManager.ensureLayout(for: container)
-            let lineHeight = layoutManager.defaultLineHeight(for: textView.font ?? .systemFont(ofSize: 13))
+            let lineHeight = layoutManager.defaultLineHeight(for: textView.font ?? .systemFont(ofSize: TextScale.size(13)))
             let used = layoutManager.usedRect(for: container).height
             let clamped = min(max(used, lineHeight), lineHeight * CGFloat(parent.maxVisibleLines))
             let height = ceil(clamped) + textView.textContainerInset.height * 2
@@ -326,6 +332,8 @@ struct ComposerView: View {
     /// makes index-in-range structural rather than something to re-check.
     @State private var recall: (entries: [String], index: Int)?
     @AppStorage("webSearchEnabled") private var webEnabled = true
+    /// ⌘+/⌘− — re-renders the composer, whose text view picks the size up.
+    @ObservedObject private var textScale = TextScaleModel.shared
     @AppStorage("accentColor") private var accentHex = Theme.defaultAccentHex
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -553,7 +561,7 @@ struct ComposerView: View {
         .overlay(alignment: .topLeading) {
             if draft.isEmpty {
                 Text(editorMode ? "Write a long prompt…" : "Message…  (“/” for shortcuts)")
-                    .font(.system(size: 13))
+                    .font(.system(size: TextScale.size(13)))
                     .foregroundStyle(.tertiary)
                     .padding(.top, 2)
                     .allowsHitTesting(false)
