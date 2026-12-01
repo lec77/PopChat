@@ -829,6 +829,112 @@ if CommandLine.arguments.contains("--smoke-bundles") {
     log.finish()
 }
 
+// Math delimiters: `$…$`/`$$…$$` and the LaTeX `\(…\)`/`\[…\]` forms all reach
+// SwiftMath instead of leaking into prose (no network, no UI).
+if CommandLine.arguments.contains("--smoke-math") {
+    var log = CheckLog()
+    _ = NSApplication.shared
+    func mathCount(_ text: String) -> Int {
+        MarkdownRenderer.segments(text).filter { if case .math = $0 { return true }; return false }.count
+    }
+    func proseText(_ text: String) -> String {
+        MarkdownRenderer.segments(text).compactMap { if case .prose(let p) = $0 { return p }; return nil }
+            .joined(separator: "\n")
+    }
+    func attachments(_ markdown: String) -> Int {
+        let rendered = MarkdownRenderer.attributedProse(markdown)
+        var count = 0
+        rendered.enumerateAttribute(.attachment, in: NSRange(location: 0, length: rendered.length)) { value, _, _ in
+            if value != nil { count += 1 }
+        }
+        return count
+    }
+
+    let maxwell = #"""
+    Maxwell’s equations describe how electric and magnetic fields are created. In differential form:
+    \[ \nabla \cdot \mathbf{E} = \frac{\rho}{\varepsilon_0} \qquad \nabla \cdot \mathbf{B} = 0 \]
+    \[ \nabla \times \mathbf{E} = -\frac{\partial \mathbf{B}}{\partial t} \]
+    """#
+    log.check("one-line \\[…\\] blocks become math", mathCount(maxwell) == 2, "math=\(mathCount(maxwell))")
+    log.check("no \\[…\\] left in prose", !proseText(maxwell).contains(#"\nabla"#), proseText(maxwell))
+    let unrendered = MarkdownRenderer.segments(maxwell).compactMap { segment -> String? in
+        guard case .math(let latex) = segment else { return nil }
+        return MarkdownRenderer.mathImage(latex, fontSize: 17, display: true) == nil ? latex : nil
+    }
+    log.check("SwiftMath typesets the Maxwell blocks", unrendered.isEmpty, unrendered.joined(separator: " | "))
+
+    let multiline = "Before\n\\[\n\\int_0^1 x\\,dx = \\tfrac12\n\\]\nAfter"
+    log.check("multi-line \\[ … \\] block becomes math", mathCount(multiline) == 1, "math=\(mathCount(multiline))")
+    log.check("prose around a block survives", proseText(multiline) == "Before\nAfter", proseText(multiline))
+
+    let midline = #"\[x^2\] is a square, and this line stays prose."#
+    log.check("a line closing mid-way is not a block", mathCount(midline) == 0)
+    log.check("…and renders inline", attachments(midline) == 1, "attachments=\(attachments(midline))")
+
+    let mixed = #"Energy \(E = mc^2\) and $x^2$."#
+    log.check("\\(…\\) and $…$ both render inline", attachments(mixed) == 2, "attachments=\(attachments(mixed))")
+    log.check("no literal \\( left", !MarkdownRenderer.attributedProse(mixed).string.contains("("))
+
+    let code = #"Use `\(foo\)` in a regex."#
+    log.check("code spans are left alone", attachments(code) == 0, "attachments=\(attachments(code))")
+    log.check("code span text intact", MarkdownRenderer.attributedProse(code).string.contains(#"\(foo\)"#),
+              MarkdownRenderer.attributedProse(code).string)
+
+    log.check("prices are not math", attachments("costs $5 and $10 today") == 0)
+    log.check("$$ blocks still work", mathCount("a\n$$\nx^2\n$$\nb") == 1 && mathCount("$$x^2$$") == 1)
+    log.finish()
+}
+
+// Text scale: ⌘+/⌘−/⌘0 step a saved scale, and the render caches hand back
+// strings and math at the new size (no network, no UI). The user's own setting
+// is restored afterwards.
+if CommandLine.arguments.contains("--smoke-textscale") {
+    var log = CheckLog()
+    _ = NSApplication.shared
+    let saved = UserDefaults.standard.object(forKey: TextScale.key)
+    func key(_ characters: String, _ modifiers: NSEvent.ModifierFlags = .command) -> Bool {
+        let event = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: 0,
+            context: nil, characters: characters, charactersIgnoringModifiers: characters,
+            isARepeat: false, keyCode: 0
+        )!
+        return FloatingPanel.handleTextScaleShortcut(event)
+    }
+    func proseSize(_ markdown: String) -> CGFloat {
+        let rendered = MarkdownRenderer.attributedProse(markdown)
+        return (rendered.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.pointSize ?? 0
+    }
+
+    TextScale.reset()
+    log.check("default is 100%", TextScale.current == 1.0)
+    log.check("body text starts at 13pt", proseSize("Hello") == 13, "size=\(proseSize("Hello"))")
+    let smallMath = MarkdownRenderer.mathImage("x^2", fontSize: TextScale.size(17), display: true)?.size.height ?? 0
+
+    log.check("⌘= is handled", key("="))
+    log.check("⌘= steps up to 110%", TextScale.current == 1.1, "scale=\(TextScale.current)")
+    log.check("⌘+ (shifted) steps up to 125%", key("+") && TextScale.current == 1.25, "scale=\(TextScale.current)")
+    log.check("cached prose comes back larger", proseSize("Hello") == TextScale.size(13), "size=\(proseSize("Hello"))")
+    log.check("code is scaled too",
+              (MarkdownRenderer.highlightedCode("let x = 1").attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?
+                  .pointSize == TextScale.size(11.5))
+    let bigMath = MarkdownRenderer.mathImage("x^2", fontSize: TextScale.size(17), display: true)?.size.height ?? 0
+    log.check("display math grows", bigMath > smallMath, "small=\(smallMath) big=\(bigMath)")
+
+    for _ in 0..<10 { _ = key("=") }
+    log.check("tops out at 160%", TextScale.current == 1.6, "scale=\(TextScale.current)")
+    log.check("⌘− steps down", key("-") && TextScale.current == 1.4, "scale=\(TextScale.current)")
+    for _ in 0..<10 { _ = key("-") }
+    log.check("bottoms out at 80%", TextScale.current == 0.8, "scale=\(TextScale.current)")
+    log.check("⌘0 resets", key("0") && TextScale.current == 1.0, "scale=\(TextScale.current)")
+    log.check("plain = is not a shortcut", !key("=", []))
+    log.check("⌥⌘= is not a shortcut", !key("=", [.command, .option]))
+    log.check("other ⌘ keys pass through", !key("p"))
+
+    if let saved { UserDefaults.standard.set(saved, forKey: TextScale.key) }
+    else { UserDefaults.standard.removeObject(forKey: TextScale.key) }
+    log.finish()
+}
+
 // Reasoning: the wire spellings, and the waiting row's line (no network, no UI).
 if CommandLine.arguments.contains("--smoke-reasoning") {
     var log = CheckLog()
@@ -1010,7 +1116,9 @@ func installBenchmarkConversation(minLength: Int) -> URL {
     ## Section heading
 
     Some **bold** prose with `inline code`, a [link](https://example.com) and \
-    inline math $e^{i\\pi} + 1 = 0$ to exercise every render path.
+    inline math $e^{i\\pi} + 1 = 0$ and \\(a^2 + b^2 = c^2\\) to exercise every render path.
+
+    \\[ \\nabla \\cdot \\mathbf{E} = \\frac{\\rho}{\\varepsilon_0} \\]
 
     ```swift
     func fib(_ n: Int) -> Int { n < 2 ? n : fib(n - 1) + fib(n - 2) }
@@ -1784,6 +1892,92 @@ if CommandLine.arguments.contains("--smoke-history") {
 // ⌘F find-in-chat: drives the real panel through open → type → step → close and
 // asserts the find field takes focus, that stepping matches moves the transcript
 // scroller, and that ⎋ tears the bar down again.
+// Text scale in the real panel: ⌘= / ⌘0 sent through the panel's own key path
+// must resize every transcript string and the composer, in place.
+if CommandLine.arguments.contains("--smoke-textscale-ui") {
+    MainActor.assumeIsolated {
+        let scratch = installFindConversation()
+        let saved = UserDefaults.standard.object(forKey: TextScale.key)
+        TextScale.reset()
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let controller = PanelController(providerStore: ProviderStore(), shortcutStore: ShortcutStore())
+        controller.show()
+
+        func finish(_ failure: String?) -> Never {
+            if let saved { UserDefaults.standard.set(saved, forKey: TextScale.key) }
+            else { UserDefaults.standard.removeObject(forKey: TextScale.key) }
+            try? FileManager.default.removeItem(at: scratch)
+            print(failure.map { "FAIL: \($0)" } ?? "PASS")
+            exit(failure == nil ? 0 : 1)
+        }
+        /// Every point size drawn in the transcript's text fields.
+        @MainActor
+        func transcriptSizes(_ panel: NSWindow) -> Set<CGFloat> {
+            var sizes = Set<CGFloat>()
+            func walk(_ view: NSView) {
+                if let field = view as? NSTextField, field.isSelectable {
+                    let text = field.attributedStringValue
+                    text.enumerateAttribute(.font, in: NSRange(location: 0, length: text.length)) { value, _, _ in
+                        if let font = value as? NSFont { sizes.insert(font.pointSize) }
+                    }
+                }
+                view.subviews.forEach(walk)
+            }
+            if let scroll = transcriptScrollView(in: panel.contentView) { walk(scroll) }
+            return sizes
+        }
+        @MainActor
+        func press(_ panel: NSWindow, _ key: String) {
+            guard let event = NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+                windowNumber: panel.windowNumber, context: nil,
+                characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: 0
+            ) else { finish("could not synthesize ⌘\(key)") }
+            if !panel.performKeyEquivalent(with: event) { finish("⌘\(key) was not handled by the panel") }
+        }
+
+        var before = Set<CGFloat>()
+        var step = 0
+        Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                guard let panel = app.windows.first(where: { $0 is FloatingPanel }) else { return }
+                step += 1
+                switch step {
+                case 1...2:
+                    return
+                case 3:
+                    before = transcriptSizes(panel)
+                    print("sizes at 100%: \(before.sorted())")
+                    if !before.contains(13) { finish("no 13pt body text in the transcript") }
+                    if composerTextView(in: panel.contentView)?.font?.pointSize != 13 { finish("composer is not 13pt") }
+                    press(panel, "=")
+                    press(panel, "=")
+                case 4...5:
+                    print("waiting: scale=\(TextScale.current) sizes=\(transcriptSizes(panel).sorted())")
+                case 6:
+                    let after = transcriptSizes(panel)
+                    let expected = Set(before.map { TextScale.size($0) })
+                    print("sizes at 125%: \(after.sorted())")
+                    if TextScale.current != 1.25 { finish("scale is \(TextScale.current), expected 1.25") }
+                    if after != expected { finish("transcript sizes \(after.sorted()), expected \(expected.sorted())") }
+                    let composer = composerTextView(in: panel.contentView)?.font?.pointSize
+                    if composer != TextScale.size(13) { finish("composer is \(composer ?? 0)pt, expected \(TextScale.size(13))") }
+                    press(panel, "0")
+                case 7:
+                    let reset = transcriptSizes(panel)
+                    if reset != before { finish("⌘0 left sizes at \(reset.sorted())") }
+                    if composerTextView(in: panel.contentView)?.font?.pointSize != 13 { finish("composer did not reset") }
+                    finish(nil)
+                default:
+                    finish("timed out")
+                }
+            }
+        }
+        app.run()
+    }
+}
+
 if CommandLine.arguments.contains("--smoke-find") {
     MainActor.assumeIsolated {
         let scratch = installFindConversation()
